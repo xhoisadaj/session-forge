@@ -8,6 +8,7 @@ use SessionForge\Contracts\RetryPolicy;
 use SessionForge\Contracts\SessionStore;
 use SessionForge\Contracts\TwoFactorProvider;
 use SessionForge\Exception\AuthenticationException;
+use SessionForge\Exception\TransientException;
 
 /**
  * The template-method core. Consumers extend this and implement exactly
@@ -48,13 +49,20 @@ abstract class SessionManager
 
                 $authState = $this->detectAuthState();
 
+                if ($authState === AuthState::Unknown) {
+                    throw new TransientException(sprintf(
+                        'Unable to determine auth state for key "%s".',
+                        $this->key,
+                    ));
+                }
+
                 if ($authState === AuthState::Authenticated) {
                     $this->persist();
 
                     return AuthResult::ok($authState, $attempt);
                 }
 
-                // AuthState::Expired, AuthState::Unauthenticated, or AuthState::Unknown.
+                // AuthState::Expired or AuthState::Unauthenticated.
                 if (!$this->authenticate()) {
                     throw new AuthenticationException(sprintf(
                         'Authentication failed for key "%s".',
