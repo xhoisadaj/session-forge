@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace SessionForge;
 
+use Psr\Log\LoggerInterface;
+use Psr\Log\NullLogger;
 use SessionForge\Contracts\RetryPolicy;
 use SessionForge\Contracts\SessionStore;
 use SessionForge\Contracts\TwoFactorProvider;
@@ -13,8 +15,8 @@ use SessionForge\Exception\TransientException;
 /**
  * The template-method core. Consumers extend this and implement exactly
  * three hooks: `checkSession()`, `authenticate()`, `detectAuthState()`.
- * Persistence and retry are owned here — hooks read/write `$this->state`
- * but never touch `$this->store` directly.
+ * Persistence, retry, and the `$state` this class saves are all owned here —
+ * hooks read/write `$this->state` but never touch `$this->store` directly.
  */
 abstract class SessionManager
 {
@@ -25,11 +27,22 @@ abstract class SessionManager
         protected readonly SessionStore $store,
         protected readonly RetryPolicy $retry,
         protected readonly TwoFactorProvider $twoFactor,
+        protected LoggerInterface $logger = new NullLogger(),
     ) {
     }
 
     /**
      * Ensure an authenticated session is available.
+     *
+     * Each iteration: `connect()` loads persisted state, then `checkSession()`
+     * as a cheap liveness probe; on failure, `detectAuthState()` gives the
+     * authoritative read. `Expired`/`Unauthenticated` trigger `authenticate()`;
+     * `Unknown` and any thrown exception go to the `RetryPolicy` before giving up.
+     *
+     * A successful `authenticate()` that leaves `$this->state` null or empty of
+     * cookies is treated as a failure — almost always a hook forgetting to set
+     * `$this->state`. Assumes cookie-based sessions; metadata-only sessions are
+     * out of scope for v0.1.
      */
     final public function ensure(): AuthResult
     {
@@ -43,6 +56,7 @@ abstract class SessionManager
 
                 if ($this->checkSession()) {
                     $this->persist();
+                    $this->logger->info('Session already authenticated.', ['key' => $this->key]);
 
                     return AuthResult::ok(AuthState::Authenticated, $attempt);
                 }
@@ -58,6 +72,7 @@ abstract class SessionManager
 
                 if ($authState === AuthState::Authenticated) {
                     $this->persist();
+                    $this->logger->info('Session confirmed authenticated.', ['key' => $this->key]);
 
                     return AuthResult::ok($authState, $attempt);
                 }
@@ -79,14 +94,28 @@ abstract class SessionManager
                 }
 
                 $this->persist();
+                $this->logger->info('Re-authenticated successfully.', ['key' => $this->key]);
 
                 return AuthResult::ok(AuthState::Authenticated, $attempt);
             } catch (\Throwable $e) {
                 $delayMs = $this->retry->nextDelayMs($attempt, $e);
 
                 if ($delayMs === null) {
+                    $this->logger->error('Authentication failed permanently.', [
+                        'key' => $this->key,
+                        'attempts' => $attempt,
+                        'error' => $e->getMessage(),
+                    ]);
+
                     return AuthResult::failed($e, $attempt);
                 }
+
+                $this->logger->warning('Authentication attempt failed, retrying.', [
+                    'key' => $this->key,
+                    'attempt' => $attempt,
+                    'delayMs' => $delayMs,
+                    'error' => $e->getMessage(),
+                ]);
 
                 $this->sleepMs($delayMs);
             }
@@ -142,6 +171,12 @@ abstract class SessionManager
     /** Authoritative state read. MUST return Unknown when it cannot tell. */
     abstract protected function detectAuthState(): AuthState;
 
+    /**
+     * Persists `$this->state`, stamping `lastUsedAt` (and `createdAt` on first
+     * save). The `??` fallback only fires on reuse paths (checkSession()/
+     * detectAuthState() confirmed already-authenticated) — a post-authenticate()
+     * empty state is rejected upstream in ensure() and never reaches here.
+     */
     private function persist(): void
     {
         $now = new \DateTimeImmutable();
