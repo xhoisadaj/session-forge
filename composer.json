@@ -1,8 +1,10 @@
 {
     "name": "xhoisadaj/session-forge",
     "description": "Authenticated session management for headless Chrome — persistence, retry, and 2FA handled for you.",
+    "version": "0.1.0",
     "type": "library",
     "license": "MIT",
+    "keywords": ["chrome-php", "headless-chrome", "session", "authentication", "2fa", "totp"],
     "require": {
         "php": "^8.2",
         "chrome-php/chrome": "^1.9",
